@@ -105,7 +105,7 @@ function usage(): void {
   console.log(`Dockploy Agent ${VERSION}
 
 Uso:
-  dockploy-agent login <URL_DOCKPLOY> <EMAIL_O_NOMBRE> <CONTRASEÑA>
+  dockploy-agent login <URL_DOCKPLOY> <EMAIL_O_NOMBRE>
   dockploy-agent configure <URL_DOCKPLOY> <TOKEN_EQUIPO>
   dockploy-agent start          Arranca en segundo plano
   dockploy-agent stop           Detiene el proceso en segundo plano
@@ -119,8 +119,11 @@ Con start puedes cerrar la terminal: el agente sigue corriendo.
 Funciona desde cualquier carpeta y se actualiza solo cuando Dockploy lo pide.
 El login usa tu cuenta un momento para crear el token del equipo y no guarda la sesión.
 
+La contraseña del login se pide en la terminal, sin eco. Para un solo uso sin terminal:
+  DOCKPLOY_PASSWORD='…' dockploy-agent login <URL> <EMAIL>
+
 Ejemplo:
-  dockploy-agent login https://dockployback.gaolania.com.es ana@empresa.com tuclave
+  dockploy-agent login https://dockployback.gaolania.com.es ana@empresa.com
   dockploy-agent start`)
 }
 
@@ -149,7 +152,7 @@ async function saveConfig(serverUrl: string, token: string, refreshToken?: strin
 
 async function loadConfig(): Promise<AgentConfig> {
   const raw = await readFile(CONFIG_PATH, 'utf8').catch(() => '')
-  if (!raw) throw new Error('Agente no configurado. Ejecuta dockploy-agent login <URL> <EMAIL> <CONTRASEÑA>')
+  if (!raw) throw new Error('Agente no configurado. Ejecuta dockploy-agent login <URL> <EMAIL>')
   const parsed = JSON.parse(raw) as Partial<AgentConfig>
   if (!parsed.serverUrl || !parsed.token) throw new Error('Configuración del agente incompleta')
   return {
@@ -217,6 +220,50 @@ async function discardUserSession(config: AgentConfig): Promise<AgentConfig> {
   const next = { serverUrl: config.serverUrl, token: config.token }
   await writeConfig(next)
   return next
+}
+
+async function readHiddenPassword(): Promise<string> {
+  const fromEnv = process.env.DOCKPLOY_PASSWORD
+  if (fromEnv) {
+    delete process.env.DOCKPLOY_PASSWORD
+    return fromEnv
+  }
+  if (!stdinStream.isTTY) {
+    const chunks: Buffer[] = []
+    for await (const chunk of stdinStream) chunks.push(Buffer.from(chunk))
+    return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '')
+  }
+  stdoutStream.write('Contraseña: ')
+  stdinStream.setRawMode(true)
+  stdinStream.resume()
+  return new Promise((resolve, reject) => {
+    let value = ''
+    const cleanup = () => {
+      stdinStream.off('data', onData)
+      stdinStream.setRawMode(false)
+    }
+    const onData = (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      if (text.includes('\u0003')) {
+        cleanup()
+        reject(new Error('Cancelado'))
+        return
+      }
+      if (text.includes('\r') || text.includes('\n') || text.includes('\u0004')) {
+        cleanup()
+        stdoutStream.write('\n')
+        resolve(value)
+        return
+      }
+      if (text === '\u007f' || text === '\b') {
+        value = value.slice(0, -1)
+        return
+      }
+      if (text.startsWith('\u001b')) return
+      value += text
+    }
+    stdinStream.on('data', onData)
+  })
 }
 
 async function loginAndEnroll(serverUrl: string, identifier: string, password: string): Promise<void> {
@@ -857,7 +904,7 @@ async function runAgent(): Promise<void> {
       )
       if (/Invalid connector token/i.test(error.message)) {
         console.error('El panel no puede marcarlo conectado: Dockploy no reconoce el token de este equipo.')
-        console.error('Vuelve a emparejar con: dockploy-agent login <URL> <EMAIL> <CONTRASEÑA>')
+        console.error('Vuelve a emparejar con: dockploy-agent login <URL> <EMAIL>')
         shutdown()
         throw error
       }
@@ -1019,12 +1066,19 @@ async function showLogs(count: number): Promise<void> {
 async function main(): Promise<void> {
   const [, , command, ...args] = process.argv
   if (command === 'login') {
-    if (args.length !== 3) {
+    if (args.length !== 2) {
+      console.error('La contraseña no se pasa como argumento. Se pide en la terminal, o en DOCKPLOY_PASSWORD para un solo uso.')
       usage()
       process.exitCode = 1
       return
     }
-    await loginAndEnroll(args[0], args[1], args[2])
+    const password = await readHiddenPassword()
+    if (!password) {
+      console.error('Falta la contraseña')
+      process.exitCode = 1
+      return
+    }
+    await loginAndEnroll(args[0], args[1], password)
     console.log(`Token de equipo guardado en ${CONFIG_PATH}`)
     return
   }
@@ -1064,7 +1118,7 @@ async function main(): Promise<void> {
     } catch (error: any) {
       console.error(`No conecta: ${error.message}`)
       if (/Invalid connector token/i.test(error.message)) {
-        console.error('Vuelve a emparejar con: dockploy-agent login <URL> <EMAIL> <CONTRASEÑA>')
+        console.error('Vuelve a emparejar con: dockploy-agent login <URL> <EMAIL>')
       }
       process.exitCode = 1
     }

@@ -42,6 +42,7 @@ test('Playwright captura carga inicial y el clic contra un servidor local', asyn
     }, {
       signal: abort.signal,
       onProgress: async () => undefined,
+      allowPrivate: true,
     })
     assert.equal(result.status, 'completed')
     assert.equal(result.users[0]?.status, 'passed')

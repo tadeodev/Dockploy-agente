@@ -1,4 +1,6 @@
-import type { Browser, BrowserContext, Page, Request } from 'playwright'
+import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
+import type { Browser, BrowserContext, Page, Request, Route } from 'playwright'
 import { mapPool } from './capacity.js'
 import {
   type LoadTestPhase,
@@ -154,19 +156,75 @@ const METADATA_HOSTS = new Set([
   '169.254.169.254',
   'metadata.google.internal',
   'metadata.google.internal.',
+  'localhost',
 ])
 
-export function loadTargetAllowed(raw: string): boolean {
+export function blockedAddress(address: string): boolean {
+  const value = address.toLowerCase()
+  const mapped = value.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
+  if (mapped) return blockedAddress(mapped[1])
+  if (isIP(value) === 6) {
+    return value === '::' || value === '::1' || /^f[cd]/.test(value) || /^fe[89ab]/.test(value)
+  }
+  const parts = value.split('.').map(Number)
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true
+  const [a, b] = parts
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && (b === 168 || b === 0)) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a >= 224) return true
+  return false
+}
+
+async function resolveHost(host: string): Promise<string[]> {
+  if (isIP(host)) return [host]
+  const records = await lookup(host, { all: true, verbatim: true })
+  return records.map((record) => record.address)
+}
+
+/** null cuando la URL se puede abrir. Las redes privadas se miran después del DNS. */
+export async function loadTargetProblem(
+  raw: string,
+  options: { allowPrivate?: boolean; resolve?: (host: string) => Promise<string[]> } = {},
+): Promise<string | null> {
   let url: URL
   try {
     url = new URL(raw)
   } catch {
-    return false
+    return 'La URL no es válida'
   }
-  if (url.username || url.password) return false
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  if (url.username || url.password) return 'La URL no puede llevar usuario ni contraseña'
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'Solo se permiten URLs http o https'
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
-  return !METADATA_HOSTS.has(host)
+  if (!host || METADATA_HOSTS.has(host)) return 'El destino es local o de metadatos'
+  if (options.allowPrivate) return null
+  let addresses: string[]
+  try {
+    addresses = await (options.resolve ?? resolveHost)(host)
+  } catch {
+    return 'No se pudo resolver el destino'
+  }
+  if (addresses.length === 0 || addresses.some((address) => blockedAddress(address))) {
+    return 'El destino resuelve a una dirección local, privada o de enlace local'
+  }
+  return null
+}
+
+async function guardNavigation(page: Page, allowPrivate: boolean): Promise<void> {
+  await page.route('**/*', async (route: Route) => {
+    const target = route.request().url()
+    if (/^(data|blob|about):/i.test(target)) {
+      await route.continue()
+      return
+    }
+    if (await loadTargetProblem(target, { allowPrivate })) {
+      await route.abort('blockedbyclient')
+      return
+    }
+    await route.continue()
+  })
 }
 
 async function runVirtualUser(
@@ -174,6 +232,7 @@ async function runVirtualUser(
   command: StartLoadTestCommand,
   userIndex: number,
   signal: AbortSignal,
+  allowPrivate = false,
 ): Promise<VirtualUserResult> {
   const startedAt = new Date()
   const requests: NetworkRequestRecord[] = []
@@ -183,12 +242,12 @@ async function runVirtualUser(
   let detach: (() => void) | undefined
   try {
     if (signal.aborted) throw new Error('cancelled')
-    if (!loadTargetAllowed(command.targetUrl)) {
-      throw new Error('La URL del test solo puede ser http(s) y no un endpoint de metadatos')
-    }
+    const problem = await loadTargetProblem(command.targetUrl, { allowPrivate })
+    if (problem) throw new Error(problem)
     context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 720 } })
     page = await context.newPage()
     page.setDefaultTimeout(command.navigationTimeoutMs)
+    await guardNavigation(page, allowPrivate)
     detach = await attachNetwork(page, () => phase, requests)
     await page.goto(command.targetUrl, {
       waitUntil: 'domcontentloaded',
@@ -279,6 +338,7 @@ export async function runLoadTest(
   options: {
     signal: AbortSignal
     onProgress: (progress: LoadTestProgress, batch: VirtualUserResult[]) => Promise<void>
+    allowPrivate?: boolean
   },
 ): Promise<LoadTestRunResult> {
   const { chromium } = await import('playwright')
@@ -305,7 +365,7 @@ export async function runLoadTest(
       if (options.signal.aborted) return
       running += 1
       await report(`Ejecutando VU-${String(userIndex).padStart(3, '0')}`)
-      const result = await runVirtualUser(browser, command, userIndex, options.signal)
+      const result = await runVirtualUser(browser, command, userIndex, options.signal, options.allowPrivate)
       running -= 1
       completed += 1
       if (result.status !== 'passed') failed += 1
