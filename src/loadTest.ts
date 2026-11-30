@@ -150,6 +150,25 @@ async function waitForQuietNetwork(page: Page, timeoutMs: number): Promise<void>
   }
 }
 
+const METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  'metadata.google.internal',
+  'metadata.google.internal.',
+])
+
+export function loadTargetAllowed(raw: string): boolean {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return false
+  }
+  if (url.username || url.password) return false
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  return !METADATA_HOSTS.has(host)
+}
+
 async function runVirtualUser(
   browser: Browser,
   command: StartLoadTestCommand,
@@ -164,6 +183,9 @@ async function runVirtualUser(
   let detach: (() => void) | undefined
   try {
     if (signal.aborted) throw new Error('cancelled')
+    if (!loadTargetAllowed(command.targetUrl)) {
+      throw new Error('La URL del test solo puede ser http(s) y no un endpoint de metadatos')
+    }
     context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 720 } })
     page = await context.newPage()
     page.setDefaultTimeout(command.navigationTimeoutMs)
