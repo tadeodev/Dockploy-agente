@@ -12,8 +12,22 @@ import { HEARTBEAT_MS, nextDelayMs } from './backoff.js'
 import { recommendedConcurrency } from './capacity.js'
 import { once } from './once.js'
 import { installChromium, isChromiumReady } from './chromium.js'
+import { assessLoadTarget, confirmLoadTarget, loadAllowedHosts } from './loadTarget.js'
 import { runLoadTest } from './loadTest.js'
-import { normalizeScenario, type StartLoadTestCommand } from './loadTestTypes.js'
+import { normalizeScenario } from './loadTestTypes.js'
+import {
+  canonicalId,
+  effectiveGrants,
+  GRANTS,
+  identityFromEnrollment,
+  isGrant,
+  screenHeartbeat,
+  type AgentCommand,
+  type Grant,
+  type StartCommand,
+  type StartDbProxyCommand,
+  type StartLoadTestCommand,
+} from './commands.js'
 import { installRoot, publishedInstallationProblem, shouldAttemptUpdate, updateInstallation, type UpdateState } from './update.js'
 import { describeRequestFailure, httpFailureMessage, REQUEST_TIMEOUT_MS } from './connection.js'
 import {
@@ -23,62 +37,22 @@ import {
   updateCloudflared,
 } from './cloudflared.js'
 
-const VERSION = '0.5.4'
+const VERSION = '0.5.5'
 const CONFIG_DIR = path.join(homedir(), '.dockploy-agent')
 const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json')
 const PID_PATH = path.join(CONFIG_DIR, 'agent.pid')
 const LOG_PATH = path.join(CONFIG_DIR, 'agent.log')
 const UPDATE_STATE_PATH = path.join(CONFIG_DIR, 'update.json')
+const AUDIT_PATH = path.join(CONFIG_DIR, 'audit.log')
 
 interface AgentConfig {
   serverUrl: string
   token: string
   refreshToken?: string
+  connectorId?: string
+  tenantId?: string
+  grants?: Grant[]
 }
-
-interface StartCommand {
-  action: 'start'
-  tunnelId: string
-  alias: string
-  port: number
-  connectorToken: string
-}
-
-interface StopCommand {
-  action: 'stop'
-  tunnelId: string
-}
-
-interface StartDbProxyCommand {
-  action: 'start-db-proxy'
-  sessionId: string
-  alias: string
-  engine: string
-}
-
-interface StopDbProxyCommand {
-  action: 'stop-db-proxy'
-  sessionId: string
-}
-
-interface PrepareLoadTestingCommand {
-  action: 'prepare-load-testing'
-  runId?: string
-}
-
-interface CancelLoadTestCommand {
-  action: 'cancel-load-test'
-  runId: string
-}
-
-type AgentCommand =
-  | StartCommand
-  | StopCommand
-  | StartDbProxyCommand
-  | StopDbProxyCommand
-  | PrepareLoadTestingCommand
-  | StartLoadTestCommand
-  | CancelLoadTestCommand
 
 interface ManagedProcess {
   child: ChildProcess
@@ -97,6 +71,10 @@ interface ManagedDbProxy {
 
 const processes = new Map<string, ManagedProcess>()
 const dbProxies = new Map<string, ManagedDbProxy>()
+// ponytail: evita repetir la misma línea en cada latido. Crece con los recursos
+// de esta ejecución y se vacía al reiniciar el proceso.
+const auditedRuns = new Set<string>()
+const announced = new Set<string>()
 let chromiumReady = false
 let installingChromium = false
 let activeLoadTest: { runId: string; abort: AbortController } | undefined
@@ -113,7 +91,15 @@ Uso:
   dockploy-agent logs           Muestra el registro
   dockploy-agent run            Arranca en primer plano (ocupa la terminal)
   dockploy-agent prepare        Instala Chromium para simulaciones de carga
+  dockploy-agent allow [permiso...]
+  dockploy-agent deny [permiso...]
   dockploy-agent status         Dice si el proceso corre y si Dockploy acepta el equipo
+
+Permisos locales: tunnel, db-proxy, load-test, update.
+Sin confirmación en este equipo no se abre una base, no se lanza una simulación
+y no se sustituye el agente. Los túneles quedan confirmados al emparejar.
+La simulación solo abre un host público confirmado aquí:
+  dockploy-agent allow-load-test https://tu-app.ejemplo
 
 Con start puedes cerrar la terminal: el agente sigue corriendo.
 Funciona desde cualquier carpeta y se actualiza solo cuando Dockploy lo pide.
@@ -141,13 +127,9 @@ async function writeConfig(config: AgentConfig): Promise<void> {
   await writeFile(CONFIG_PATH, JSON.stringify(config, null, 2), { mode: 0o600 })
 }
 
-async function saveConfig(serverUrl: string, token: string, refreshToken?: string): Promise<void> {
-  if (!token.startsWith('dcp_')) throw new Error('El token del equipo no es válido')
-  await writeConfig({
-    serverUrl: normalizeServerUrl(serverUrl),
-    token,
-    ...(refreshToken ? { refreshToken } : {}),
-  })
+async function saveConfig(config: AgentConfig): Promise<void> {
+  if (!config.token.startsWith('dcp_')) throw new Error('El token del equipo no es válido')
+  await writeConfig({ ...config, serverUrl: normalizeServerUrl(config.serverUrl) })
 }
 
 async function loadConfig(): Promise<AgentConfig> {
@@ -155,10 +137,14 @@ async function loadConfig(): Promise<AgentConfig> {
   if (!raw) throw new Error('Agente no configurado. Ejecuta dockploy-agent login <URL> <EMAIL>')
   const parsed = JSON.parse(raw) as Partial<AgentConfig>
   if (!parsed.serverUrl || !parsed.token) throw new Error('Configuración del agente incompleta')
+  const connectorId = canonicalId(parsed.connectorId)
+  const tenantId = canonicalId(parsed.tenantId)
   return {
     serverUrl: normalizeServerUrl(parsed.serverUrl),
     token: parsed.token,
     refreshToken: parsed.refreshToken,
+    ...(connectorId && tenantId ? { connectorId, tenantId } : {}),
+    ...(Array.isArray(parsed.grants) ? { grants: effectiveGrants(parsed.grants) } : {}),
   }
 }
 
@@ -193,15 +179,15 @@ async function enrollDevice(
   serverUrl: string,
   accessToken: string,
   name: string,
-): Promise<string> {
-  const enrolled = await postJson<{ token: string }>(
+): Promise<{ token: string; connectorId: string; tenantId: string }> {
+  const enrolled = await postJson<{ token: string; connector: unknown }>(
     serverUrl,
     '/api/remote-connectors/enroll',
     { name },
     accessToken,
   )
   if (!enrolled.token?.startsWith('dcp_')) throw new Error('Dockploy no devolvió un token de equipo')
-  return enrolled.token
+  return { token: enrolled.token, ...identityFromEnrollment(enrolled.connector) }
 }
 
 /** La sesión de usuario no se queda en el equipo: con ella el código local llamaría a Dockploy como el usuario. */
@@ -217,7 +203,14 @@ async function discardUserSession(config: AgentConfig): Promise<AgentConfig> {
   } catch {
     // Si el token ya no vale, basta con borrarlo del disco.
   }
-  const next = { serverUrl: config.serverUrl, token: config.token }
+  const next: AgentConfig = {
+    serverUrl: config.serverUrl,
+    token: config.token,
+    ...(config.connectorId && config.tenantId
+      ? { connectorId: config.connectorId, tenantId: config.tenantId }
+      : {}),
+    ...(config.grants ? { grants: config.grants } : {}),
+  }
   await writeConfig(next)
   return next
 }
@@ -273,9 +266,24 @@ async function loginAndEnroll(serverUrl: string, identifier: string, password: s
     '/api/auth/login',
     { email: identifier, password },
   )
-  const token = await enrollDevice(url, session.accessToken, hostname())
+  const enrolled = await enrollDevice(url, session.accessToken, hostname())
   await postJson(url, '/api/auth/logout', {}, session.accessToken).catch(() => undefined)
-  await saveConfig(url, token)
+  let grants: Grant[] = ['tunnel']
+  const previous = await loadConfig().catch(() => null)
+  if (
+    previous?.connectorId === enrolled.connectorId
+    && previous.tenantId === enrolled.tenantId
+    && previous.grants
+  ) {
+    grants = previous.grants
+  }
+  await saveConfig({
+    serverUrl: url,
+    token: enrolled.token,
+    connectorId: enrolled.connectorId,
+    tenantId: enrolled.tenantId,
+    grants,
+  })
 }
 
 async function api<T>(
@@ -671,6 +679,16 @@ async function startLoadTest(config: AgentConfig, command: StartLoadTestCommand)
   const abort = new AbortController()
   activeLoadTest = { runId: command.runId, abort }
   try {
+    const allowed = await loadAllowedHosts()
+    const decision = await assessLoadTarget(command.targetUrl, { allowed })
+    if (!decision.ok) {
+      console.error(`[load-test ${command.runId}] ${decision.message}`)
+      await reportLoadTest(config, command.runId, 'complete', {
+        status: 'failed',
+        failureReason: decision.message,
+      })
+      return
+    }
     if (!await ensureChromium(config, command.runId)) return
     await reportLoadTest(config, command.runId, 'status', { status: 'running', message: 'Lanzando usuarios virtuales' })
     console.log(`[load-test ${command.runId}] ${command.virtualUsers} usuarios → ${command.targetUrl}`)
@@ -688,6 +706,9 @@ async function startLoadTest(config: AgentConfig, command: StartLoadTestCommand)
         }
       },
     })
+    if (result.status === 'failed' && result.failureReason) {
+      console.error(`[load-test ${command.runId}] ${result.failureReason}`)
+    }
     await reportLoadTest(config, command.runId, 'complete', {
       status: result.status,
       failureReason: result.failureReason,
@@ -791,10 +812,87 @@ function logConnection(serverUrl: string, info: HeartbeatInfo, kind: 'connected'
   console.log(`Conectado a ${serverUrl} (${info.elapsedMs} ms).${id}${orders}`)
 }
 
-async function heartbeat(config: AgentConfig): Promise<HeartbeatInfo> {
+function announce(line: string): void {
+  if (announced.has(line)) return
+  announced.add(line)
+  console.error(line)
+}
+
+function commandResourceId(command: AgentCommand): string {
+  switch (command.action) {
+    case 'start':
+    case 'stop':
+      return command.tunnelId
+    case 'start-db-proxy':
+    case 'stop-db-proxy':
+      return command.sessionId
+    default:
+      return command.runId
+  }
+}
+
+function hasLocalEffect(command: AgentCommand): boolean {
+  switch (command.action) {
+    case 'start': return !processes.has(command.tunnelId)
+    case 'stop': return processes.has(command.tunnelId)
+    case 'start-db-proxy': return !dbProxies.has(command.sessionId)
+    case 'stop-db-proxy': return dbProxies.has(command.sessionId)
+    case 'prepare-load-testing': return !chromiumReady && !installingChromium
+    case 'start-load-test': return activeLoadTest?.runId !== command.runId
+    case 'cancel-load-test': return activeLoadTest?.runId === command.runId
+  }
+}
+
+async function auditLocal(entry: Record<string, unknown>): Promise<void> {
+  const line = `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`
+  await mkdir(CONFIG_DIR, { recursive: true, mode: 0o700 }).catch(() => undefined)
+  await appendFile(AUDIT_PATH, line, { mode: 0o600 }).catch((error) => {
+    console.error('No se pudo auditar la orden:', error instanceof Error ? error.message : error)
+  })
+}
+
+function noteCommand(config: AgentConfig, command: AgentCommand): void {
+  if (command.action === 'stop') auditedRuns.delete(`start:${command.tunnelId}`)
+  if (command.action === 'stop-db-proxy') auditedRuns.delete(`start-db-proxy:${command.sessionId}`)
+  if (command.action === 'cancel-load-test') {
+    auditedRuns.delete(`start-load-test:${command.runId}`)
+    auditedRuns.delete(`prepare-load-testing:${command.runId}`)
+  }
+  if (!hasLocalEffect(command)) return
+  const key = `${command.action}:${commandResourceId(command)}`
+  if (auditedRuns.has(key)) return
+  auditedRuns.add(key)
+  void auditLocal({
+    action: command.action,
+    connectorId: config.connectorId,
+    tenantId: config.tenantId,
+    resourceId: commandResourceId(command),
+  })
+}
+
+async function heartbeat(config: AgentConfig): Promise<{ config: AgentConfig; info: HeartbeatInfo }> {
   const { body, elapsedMs } = await postHeartbeat(config)
-  const commands = Array.isArray(body.commands) ? body.commands : []
-  if (body.expectedCloudflaredVersion) expectedCloudflaredVersion = body.expectedCloudflaredVersion
+  const screened = screenHeartbeat({
+    body,
+    pinned: { connectorId: config.connectorId, tenantId: config.tenantId },
+    grants: config.grants,
+    version: VERSION,
+  })
+
+  let next = config
+  if (screened.mismatch) {
+    announce('Latido de otro equipo o de otro usuario. No se ejecuta ninguna orden.')
+  } else if (
+    screened.identity
+    && (config.connectorId !== screened.identity.connectorId || config.tenantId !== screened.identity.tenantId)
+  ) {
+    next = { ...config, connectorId: screened.identity.connectorId, tenantId: screened.identity.tenantId }
+    await writeConfig(next)
+  }
+
+  if (!screened.mismatch && screened.expectedCloudflaredVersion) {
+    expectedCloudflaredVersion = screened.expectedCloudflaredVersion
+  }
   if (
     expectedCloudflaredVersion
     && cloudflaredBlockReason(cloudflaredVersion, expectedCloudflaredVersion)
@@ -805,28 +903,38 @@ async function heartbeat(config: AgentConfig): Promise<HeartbeatInfo> {
     maintainCloudflared()
   }
 
-  for (const command of commands) {
-    if (command.action === 'start') await startTunnel(config, command)
-    else if (command.action === 'stop') await stopTunnel(config, command.tunnelId)
-    else if (command.action === 'start-db-proxy') await startDbProxy(config, command)
-    else if (command.action === 'stop-db-proxy') await stopDbProxy(config, command.sessionId)
-    else if (command.action === 'prepare-load-testing') void ensureChromium(config, command.runId)
-    else if (command.action === 'start-load-test') void startLoadTest(config, command)
-    else if (command.action === 'cancel-load-test') cancelLoadTest(command.runId)
-    else console.error(`Orden desconocida del servidor: ${String((command as { action?: unknown }).action)}`)
+  for (const rejected of screened.rejected) {
+    announce(`Orden rechazada (${rejected.action}): ${rejected.reason}`)
+  }
+  if (screened.updateNeedsConfirmation) {
+    announce('Dockploy pidió actualizar, pero este equipo no lo ha confirmado. Ejecuta: dockploy-agent allow update')
   }
 
-  if (body.forceUpdate) await forceUpdate(config)
-  else await maybeAutoUpdate(body.expectedAgentVersion)
+  for (const command of screened.commands) {
+    noteCommand(next, command)
+    if (command.action === 'start') await startTunnel(next, command)
+    else if (command.action === 'stop') await stopTunnel(next, command.tunnelId)
+    else if (command.action === 'start-db-proxy') await startDbProxy(next, command)
+    else if (command.action === 'stop-db-proxy') await stopDbProxy(next, command.sessionId)
+    else if (command.action === 'prepare-load-testing') void ensureChromium(next, command.runId)
+    else if (command.action === 'start-load-test') void startLoadTest(next, command)
+    else cancelLoadTest(command.runId)
+  }
+
+  if (screened.forceUpdate) await forceUpdate(next)
+  else if (screened.expectedAgentVersion) await maybeAutoUpdate(screened.expectedAgentVersion)
   return {
-    connectorId: body.connectorId ? String(body.connectorId) : undefined,
-    commandCount: commands.length,
-    elapsedMs,
+    config: next,
+    info: {
+      connectorId: screened.mismatch ? config.connectorId : screened.identity?.connectorId,
+      commandCount: screened.commands.length,
+      elapsedMs,
+    },
   }
 }
 
 async function heartbeatWithRenewal(config: AgentConfig): Promise<{ config: AgentConfig; info: HeartbeatInfo }> {
-  return { config, info: await heartbeat(config) }
+  return heartbeat(config)
 }
 
 function assertCloudflaredInstalled(): void {
@@ -964,6 +1072,12 @@ async function relaunchAfterUpdate(): Promise<void> {
 }
 
 async function forceUpdate(config: AgentConfig): Promise<void> {
+  void auditLocal({
+    action: 'update',
+    connectorId: config.connectorId,
+    tenantId: config.tenantId,
+    resourceId: 'agent',
+  })
   try {
     await api(config, '/api/remote-agent/update-ack', { method: 'POST', body: '{}' })
   } catch (error: any) {
@@ -988,6 +1102,7 @@ async function maybeAutoUpdate(expected?: string): Promise<void> {
   // Se anota antes de empezar: si la versión pedida no llega a publicarse, el
   // agente no repite el git pull en cada latido.
   await writeUpdateState({ target: expected, attemptedAt: Date.now() })
+  void auditLocal({ action: 'update', resourceId: 'agent', target: expected })
   console.log(`Dockploy espera la versión ${expected} y esta es la ${VERSION}. Actualizando...`)
 
   const outcome = await updateInstallation(installRoot(import.meta.url), (line) => console.log(line))
@@ -1088,8 +1203,33 @@ async function main(): Promise<void> {
       process.exitCode = 1
       return
     }
-    await saveConfig(args[0], args[1])
+    await saveConfig({ serverUrl: args[0], token: args[1], grants: ['tunnel'] })
     console.log(`Configuración guardada en ${CONFIG_PATH}`)
+    console.log('Confirmado en este equipo: tunnel. Para el resto: dockploy-agent allow db-proxy')
+    return
+  }
+  if (command === 'allow' || command === 'deny') {
+    const config = await loadConfig()
+    if (args.length === 0 || args.some((arg) => !isGrant(arg))) {
+      const current = effectiveGrants(config.grants)
+      console.log(`Confirmado en este equipo: ${current.join(', ') || 'ninguno'}`)
+      console.log(`Permisos: ${GRANTS.join(', ')}`)
+      console.log('Uso: dockploy-agent allow db-proxy')
+      console.log('     dockploy-agent deny update')
+      if (args.length > 0) {
+        console.error('Hay un permiso que este equipo no reconoce.')
+        process.exitCode = 1
+      }
+      return
+    }
+    const next = new Set(effectiveGrants(config.grants))
+    for (const arg of args.filter(isGrant)) {
+      if (command === 'allow') next.add(arg)
+      else next.delete(arg)
+    }
+    await writeConfig({ ...config, grants: [...next] })
+    console.log(`Confirmado en este equipo: ${[...next].join(', ') || 'ninguno'}`)
+    console.log('El token del equipo, en Dockploy, tiene que incluir el mismo permiso.')
     return
   }
   if (command === 'status') {
@@ -1105,12 +1245,19 @@ async function main(): Promise<void> {
       ? 'cloudflared: no está instalado. Sin él el agente no arranca y el panel no lo marca conectado.'
       : `cloudflared: ${versionInstalada || 'instalado'}`)
     console.log(`Simulaciones: Chromium ${(await isChromiumReady()) ? 'listo' : 'pendiente (dockploy-agent prepare)'}`)
+    const confirmed = effectiveGrants(config.grants)
+    console.log(`Confirmado en este equipo: ${confirmed.join(', ') || 'ninguno'}`)
     console.log(`Comprobando ${config.serverUrl}${HEARTBEAT_ENDPOINT} ...`)
     try {
       const { body, elapsedMs } = await postHeartbeat(config)
-      const id = body.connectorId ? String(body.connectorId) : 'sin id'
-      const orders = Array.isArray(body.commands) ? body.commands.length : 0
-      console.log(`Conectado. Dockploy aceptó el equipo ${id} en ${elapsedMs} ms. Órdenes pendientes: ${orders}.`)
+      const screened = screenHeartbeat({
+        body,
+        pinned: { connectorId: config.connectorId, tenantId: config.tenantId },
+        grants: config.grants,
+        version: VERSION,
+      })
+      const id = screened.identity?.connectorId || config.connectorId || 'sin id'
+      console.log(`Conectado. Dockploy aceptó el equipo ${id} en ${elapsedMs} ms. Órdenes aceptadas: ${screened.commands.length}. Rechazadas: ${screened.rejected.length}.`)
       if (!pid) {
         console.log('El token vale, pero el proceso está parado: el panel volverá a offline en unos 30 segundos.')
         console.log('Déjalo en marcha con: dockploy-agent start')
@@ -1143,6 +1290,22 @@ async function main(): Promise<void> {
     }
     await installChromium((line) => console.log(line))
     console.log('Chromium listo para simulaciones.')
+    return
+  }
+  if (command === 'allow-load-test') {
+    if (args.length > 1) {
+      usage()
+      process.exitCode = 1
+      return
+    }
+    if (args.length === 0) {
+      const hosts = [...await loadAllowedHosts()].sort()
+      console.log(hosts.length > 0 ? hosts.join('\n') : 'No hay hosts confirmados para simulaciones.')
+      return
+    }
+    const host = await confirmLoadTarget(args[0])
+    console.log(`Host confirmado en este equipo: ${host}`)
+    console.log('Si ese DNS pasa a apuntar a una red interna, el test se rechaza igual.')
     return
   }
   if (command === 'update') {
