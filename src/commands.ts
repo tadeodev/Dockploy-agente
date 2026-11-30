@@ -5,11 +5,12 @@ import { isNewerVersion } from './update.js'
 
 // El latido no es una consola remota. Cada orden tiene que coincidir con el
 // equipo y el usuario fijados en este ordenador, estar en la lista blanca y,
-// si abre un túnel, una base, una simulación o sustituye el agente, tener
-// confirmación local (`dockploy-agent allow`). Parar no abre nada: apaga un
-// proceso que este agente levantó o le dice al servidor que aquí no hay nada.
+// si abre un túnel, una base o una simulación, tener confirmación local
+// (`dockploy-agent allow`). Parar no abre nada: apaga un proceso que este
+// agente levantó o le dice al servidor que aquí no hay nada. Actualizar el
+// agente no se confirma: en los ordenadores de la empresa es automático.
 
-export const GRANTS = ['tunnel', 'db-proxy', 'load-test', 'update'] as const
+export const GRANTS = ['tunnel', 'db-proxy', 'load-test'] as const
 export type Grant = (typeof GRANTS)[number]
 
 const OBJECT_ID = /^[a-f\d]{24}$/i
@@ -74,7 +75,6 @@ export interface ScreenResult {
   expectedAgentVersion?: string
   expectedCloudflaredVersion?: string
   forceUpdate: boolean
-  updateNeedsConfirmation: boolean
 }
 
 export function isGrant(value: string): value is Grant {
@@ -122,7 +122,6 @@ export function screenHeartbeat(input: {
     commands: [],
     rejected,
     forceUpdate: false,
-    updateNeedsConfirmation: false,
   }
   if (!input.body || typeof input.body !== 'object' || Array.isArray(input.body)) {
     rejected.push({ action: 'latido', reason: 'la respuesta no es válida' })
@@ -158,17 +157,14 @@ export function screenHeartbeat(input: {
 
   const expected = versionOf(record.expectedAgentVersion)
   const newer = Boolean(expected && isNewerVersion(expected, input.version))
-  const asked = record.forceUpdate === true
-  const canUpdate = grants.includes('update')
   return {
     identity,
     mismatch: false,
     commands,
     rejected,
-    expectedAgentVersion: newer && canUpdate ? expected || undefined : undefined,
+    expectedAgentVersion: newer ? expected || undefined : undefined,
     expectedCloudflaredVersion: versionOf(record.expectedCloudflaredVersion) || undefined,
-    forceUpdate: asked && canUpdate,
-    updateNeedsConfirmation: (newer || asked) && !canUpdate,
+    forceUpdate: record.forceUpdate === true,
   }
 }
 

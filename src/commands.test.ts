@@ -96,7 +96,7 @@ test('una orden de otro equipo o sin vínculo se rechaza entera', () => {
 test('un latido de otro usuario no ejecuta nada ni cambia la versión pedida', () => {
   const screened = screenHeartbeat({
     version: '0.5.5',
-    grants: ['tunnel', 'update'],
+    grants: ['tunnel'],
     pinned: { connectorId: CONNECTOR, tenantId: TENANT },
     body: {
       connectorId: CONNECTOR,
@@ -198,16 +198,15 @@ test('una simulación https con el permiso local sí pasa, con límites del serv
   assert.equal(tooMany.commands.length, 0)
 })
 
-test('actualizar exige confirmación local y una versión con forma de semver', () => {
-  const blocked = heartbeat([], { forceUpdate: true, expectedAgentVersion: '9.0.0', expectedCloudflaredVersion: '2025.8.1' })
-  assert.equal(blocked.forceUpdate, false)
-  assert.equal(blocked.expectedAgentVersion, undefined)
-  assert.equal(blocked.updateNeedsConfirmation, true)
-  assert.equal(blocked.expectedCloudflaredVersion, '2025.8.1')
+test('actualizar no pide confirmación local y solo acepta una versión semver', () => {
+  const automatic = heartbeat([], { forceUpdate: true, expectedAgentVersion: '9.0.0', expectedCloudflaredVersion: '2025.8.1' })
+  assert.equal(automatic.forceUpdate, true)
+  assert.equal(automatic.expectedAgentVersion, '9.0.0')
+  assert.equal(automatic.expectedCloudflaredVersion, '2025.8.1')
 
-  const allowed = screenHeartbeat({
+  const withoutGrant = screenHeartbeat({
     version: '0.5.5',
-    grants: ['tunnel', 'update'],
+    grants: [],
     pinned: { connectorId: CONNECTOR, tenantId: TENANT },
     body: {
       connectorId: CONNECTOR,
@@ -218,10 +217,9 @@ test('actualizar exige confirmación local y una versión con forma de semver', 
       expectedCloudflaredVersion: 'latest; rm -rf /',
     },
   })
-  assert.equal(allowed.forceUpdate, true)
-  assert.equal(allowed.expectedAgentVersion, '9.0.0')
-  assert.equal(allowed.expectedCloudflaredVersion, undefined)
-  assert.equal(allowed.updateNeedsConfirmation, false)
+  assert.equal(withoutGrant.forceUpdate, true)
+  assert.equal(withoutGrant.expectedAgentVersion, '9.0.0')
+  assert.equal(withoutGrant.expectedCloudflaredVersion, undefined)
 })
 
 test('el alta del equipo lee el usuario aunque venga anidado', () => {

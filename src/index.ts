@@ -37,7 +37,7 @@ import {
   updateCloudflared,
 } from './cloudflared.js'
 
-const VERSION = '0.5.5'
+const VERSION = '0.5.6'
 const CONFIG_DIR = path.join(homedir(), '.dockploy-agent')
 const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json')
 const PID_PATH = path.join(CONFIG_DIR, 'agent.pid')
@@ -95,9 +95,9 @@ Uso:
   dockploy-agent deny [permiso...]
   dockploy-agent status         Dice si el proceso corre y si Dockploy acepta el equipo
 
-Permisos locales: tunnel, db-proxy, load-test, update.
-Sin confirmación en este equipo no se abre una base, no se lanza una simulación
-y no se sustituye el agente. Los túneles quedan confirmados al emparejar.
+Permisos locales: tunnel, db-proxy, load-test.
+Sin confirmación en este equipo no se abre una base ni se lanza una simulación.
+Los túneles quedan confirmados al emparejar. El agente se actualiza solo.
 La simulación solo abre un host público confirmado aquí:
   dockploy-agent allow-load-test https://tu-app.ejemplo
 
@@ -906,9 +906,6 @@ async function heartbeat(config: AgentConfig): Promise<{ config: AgentConfig; in
   for (const rejected of screened.rejected) {
     announce(`Orden rechazada (${rejected.action}): ${rejected.reason}`)
   }
-  if (screened.updateNeedsConfirmation) {
-    announce('Dockploy pidió actualizar, pero este equipo no lo ha confirmado. Ejecuta: dockploy-agent allow update')
-  }
 
   for (const command of screened.commands) {
     noteCommand(next, command)
@@ -1210,20 +1207,25 @@ async function main(): Promise<void> {
   }
   if (command === 'allow' || command === 'deny') {
     const config = await loadConfig()
-    if (args.length === 0 || args.some((arg) => !isGrant(arg))) {
+    const requested = args.filter((arg) => arg !== 'update')
+    if (args.includes('update')) {
+      console.log('La actualización del agente es automática. No se confirma en el equipo.')
+      if (requested.length === 0) return
+    }
+    if (requested.length === 0 || requested.some((arg) => !isGrant(arg))) {
       const current = effectiveGrants(config.grants)
       console.log(`Confirmado en este equipo: ${current.join(', ') || 'ninguno'}`)
       console.log(`Permisos: ${GRANTS.join(', ')}`)
       console.log('Uso: dockploy-agent allow db-proxy')
-      console.log('     dockploy-agent deny update')
-      if (args.length > 0) {
+      console.log('     dockploy-agent deny load-test')
+      if (requested.some((arg) => !isGrant(arg))) {
         console.error('Hay un permiso que este equipo no reconoce.')
         process.exitCode = 1
       }
       return
     }
     const next = new Set(effectiveGrants(config.grants))
-    for (const arg of args.filter(isGrant)) {
+    for (const arg of requested.filter(isGrant)) {
       if (command === 'allow') next.add(arg)
       else next.delete(arg)
     }
