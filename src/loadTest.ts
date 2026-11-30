@@ -1,7 +1,12 @@
-import { lookup } from 'node:dns/promises'
-import { isIP } from 'node:net'
-import type { Browser, BrowserContext, Page, Request, Route } from 'playwright'
+import type { Browser, BrowserContext, Page, Request } from 'playwright'
 import { mapPool } from './capacity.js'
+import {
+  type TargetDecision,
+  assessLoadTarget,
+  decideRequest,
+  loadAllowedHosts,
+  vetRequest,
+} from './loadTarget.js'
 import {
   type LoadTestPhase,
   type LoadTestScenario,
@@ -152,78 +157,46 @@ async function waitForQuietNetwork(page: Page, timeoutMs: number): Promise<void>
   }
 }
 
-const METADATA_HOSTS = new Set([
-  '169.254.169.254',
-  'metadata.google.internal',
-  'metadata.google.internal.',
-  'localhost',
-])
-
-export function blockedAddress(address: string): boolean {
-  const value = address.toLowerCase()
-  const mapped = value.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
-  if (mapped) return blockedAddress(mapped[1])
-  if (isIP(value) === 6) {
-    return value === '::' || value === '::1' || /^f[cd]/.test(value) || /^fe[89ab]/.test(value)
-  }
-  const parts = value.split('.').map(Number)
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true
-  const [a, b] = parts
-  if (a === 0 || a === 10 || a === 127) return true
-  if (a === 169 && b === 254) return true
-  if (a === 172 && b >= 16 && b <= 31) return true
-  if (a === 192 && (b === 168 || b === 0)) return true
-  if (a === 100 && b >= 64 && b <= 127) return true
-  if (a >= 224) return true
-  return false
+function isMainDocument(request: Request, page: Page): boolean {
+  if (!request.isNavigationRequest() || request.resourceType() !== 'document') return false
+  const frame = request.frame()
+  return !frame || frame === page.mainFrame()
 }
 
-async function resolveHost(host: string): Promise<string[]> {
-  if (isIP(host)) return [host]
-  const records = await lookup(host, { all: true, verbatim: true })
-  return records.map((record) => record.address)
-}
-
-/** null cuando la URL se puede abrir. Las redes privadas se miran después del DNS. */
-export async function loadTargetProblem(
-  raw: string,
-  options: { allowPrivate?: boolean; resolve?: (host: string) => Promise<string[]> } = {},
-): Promise<string | null> {
-  let url: URL
-  try {
-    url = new URL(raw)
-  } catch {
-    return 'La URL no es válida'
-  }
-  if (url.username || url.password) return 'La URL no puede llevar usuario ni contraseña'
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'Solo se permiten URLs http o https'
-  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
-  if (!host || METADATA_HOSTS.has(host)) return 'El destino es local o de metadatos'
-  if (options.allowPrivate) return null
-  let addresses: string[]
-  try {
-    addresses = await (options.resolve ?? resolveHost)(host)
-  } catch {
-    return 'No se pudo resolver el destino'
-  }
-  if (addresses.length === 0 || addresses.some((address) => blockedAddress(address))) {
-    return 'El destino resuelve a una dirección local, privada o de enlace local'
-  }
-  return null
-}
-
-async function guardNavigation(page: Page, allowPrivate: boolean): Promise<void> {
-  await page.route('**/*', async (route: Route) => {
-    const target = route.request().url()
-    if (/^(data|blob|about):/i.test(target)) {
+async function installTargetGuard(
+  page: Page,
+  allowed: ReadonlySet<string>,
+  onMainFrameDenied: (message: string) => void,
+): Promise<void> {
+  const context = page.context()
+  await context.route('**/*', async (route) => {
+    const request = route.request()
+    let mainFrame = false
+    try {
+      mainFrame = isMainDocument(request, page)
+      const decision = decideRequest(await vetRequest(request.url()), mainFrame, allowed)
+      if (!decision.ok) {
+        if (mainFrame) onMainFrameDenied(decision.message)
+        await route.abort('blockedbyclient')
+        return
+      }
       await route.continue()
-      return
+    } catch {
+      if (mainFrame) onMainFrameDenied('El destino no se pudo comprobar')
+      await route.abort('blockedbyclient').catch(() => undefined)
     }
-    if (await loadTargetProblem(target, { allowPrivate })) {
-      await route.abort('blockedbyclient')
-      return
+  })
+  await context.routeWebSocket(() => true, async (socket) => {
+    try {
+      const decision = await vetRequest(socket.url())
+      if (!decision.ok) {
+        await socket.close({ code: 1008, reason: 'blocked' })
+        return
+      }
+      socket.connectToServer()
+    } catch {
+      await socket.close({ code: 1008, reason: 'blocked' }).catch(() => undefined)
     }
-    await route.continue()
   })
 }
 
@@ -232,7 +205,7 @@ async function runVirtualUser(
   command: StartLoadTestCommand,
   userIndex: number,
   signal: AbortSignal,
-  allowPrivate = false,
+  allowed: ReadonlySet<string> | undefined,
 ): Promise<VirtualUserResult> {
   const startedAt = new Date()
   const requests: NetworkRequestRecord[] = []
@@ -240,34 +213,42 @@ async function runVirtualUser(
   let context: BrowserContext | undefined
   let page: Page | undefined
   let detach: (() => void) | undefined
+  let navigationFailure: string | undefined
   try {
     if (signal.aborted) throw new Error('cancelled')
-    const problem = await loadTargetProblem(command.targetUrl, { allowPrivate })
-    if (problem) throw new Error(problem)
     context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 720 } })
     page = await context.newPage()
     page.setDefaultTimeout(command.navigationTimeoutMs)
-    await guardNavigation(page, allowPrivate)
+    if (allowed) {
+      await installTargetGuard(page, allowed, (message) => {
+        navigationFailure ??= message
+      })
+    }
     detach = await attachNetwork(page, () => phase, requests)
     await page.goto(command.targetUrl, {
       waitUntil: 'domcontentloaded',
       timeout: command.navigationTimeoutMs,
     })
+    if (navigationFailure) throw new Error(navigationFailure)
     await waitForQuietNetwork(page, Math.min(command.navigationTimeoutMs, 15_000))
     for (const step of command.scenario.steps) {
       if (signal.aborted) throw new Error('cancelled')
+      if (navigationFailure) throw new Error(navigationFailure)
       await runStep(page, step, command.navigationTimeoutMs)
       phase = 'after-click'
+      if (navigationFailure) throw new Error(navigationFailure)
       await waitForQuietNetwork(page, command.afterClickTimeoutMs)
     }
     const finishedAt = new Date()
     return summarizeUser(userIndex, 'passed', startedAt, finishedAt, requests)
   } catch (error) {
     const finishedAt = new Date()
-    const message = signal.aborted ? 'cancelled' : (error instanceof Error ? error.message : String(error))
+    const cancelled = signal.aborted && !navigationFailure
+    const message = navigationFailure
+      || (cancelled ? 'cancelled' : (error instanceof Error ? error.message : String(error)))
     return summarizeUser(
       userIndex,
-      signal.aborted ? 'cancelled' : 'failed',
+      cancelled ? 'cancelled' : 'failed',
       startedAt,
       finishedAt,
       requests,
@@ -338,9 +319,22 @@ export async function runLoadTest(
   options: {
     signal: AbortSignal
     onProgress: (progress: LoadTestProgress, batch: VirtualUserResult[]) => Promise<void>
+    // ponytail: solo el e2e local. startLoadTest no copia este flag del heartbeat.
     allowPrivate?: boolean
   },
 ): Promise<LoadTestRunResult> {
+  const allowed = options.allowPrivate ? undefined : await loadAllowedHosts()
+  if (allowed) {
+    const decision = await assessLoadTarget(command.targetUrl, { allowed })
+    if (!decision.ok) {
+      return {
+        status: 'failed',
+        failureReason: decision.message,
+        users: [],
+        timeline: [],
+      }
+    }
+  }
   const { chromium } = await import('playwright')
   const browser = await chromium.launch({ headless: true })
   const indexes = Array.from({ length: command.virtualUsers }, (_, index) => index + 1)
@@ -365,7 +359,7 @@ export async function runLoadTest(
       if (options.signal.aborted) return
       running += 1
       await report(`Ejecutando VU-${String(userIndex).padStart(3, '0')}`)
-      const result = await runVirtualUser(browser, command, userIndex, options.signal, options.allowPrivate)
+      const result = await runVirtualUser(browser, command, userIndex, options.signal, allowed)
       running -= 1
       completed += 1
       if (result.status !== 'passed') failed += 1
