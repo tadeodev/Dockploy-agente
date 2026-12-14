@@ -53,9 +53,9 @@ Ficheros en `~/.dockploy-agent/` (Windows: `%USERPROFILE%\.dockploy-agent\`): `c
 **No tienes que hacer nada.** Cuando Dockploy empieza a pedir una versión más nueva,
 el agente se descarga el cambio, se recompila y se reinicia solo. Lo verás en `logs`.
 
-Solo instala el commit que GitHub tiene firmado en `main` de
-`tadeodev/Dockploy-agente`. Si el remoto apunta a otro sitio, o el commit no
-está firmado, la actualización se detiene y sigue con la versión que ya corre.
+Solo instala el commit publicado en `main` de `tadeodev/Dockploy-agente`.
+Comprueba que el remoto sea el oficial y que el SHA descargado coincida con
+el publicado en GitHub. No exige una firma criptográfica del commit.
 Tampoco arranca si esa copia tiene cambios sin subir o commits que no están en `main`.
 `npm ci` no ejecuta scripts de instalación de dependencias.
 
@@ -63,6 +63,13 @@ Si quieres forzarlo, este comando funciona **desde cualquier carpeta**:
 
 ```bash
 dockploy-agent update
+```
+
+Si una versión anterior a 0.5.7 rechaza el commit por no estar firmado,
+actualiza una sola vez desde la carpeta del repositorio oficial (sin cambios locales):
+
+```bash
+git pull --ff-only origin main && npm ci --ignore-scripts --no-audit --no-fund && npm run build && dockploy-agent stop && dockploy-agent start
 ```
 
 Si sale `command not found`, es que el comando no está en el PATH. Déjalo puesto una

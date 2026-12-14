@@ -37,7 +37,7 @@ import {
   updateCloudflared,
 } from './cloudflared.js'
 
-const VERSION = '0.5.6'
+const VERSION = '0.5.7'
 const CONFIG_DIR = path.join(homedir(), '.dockploy-agent')
 const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json')
 const PID_PATH = path.join(CONFIG_DIR, 'agent.pid')

@@ -64,11 +64,10 @@ export function isOfficialRemote(url: string): boolean {
 
 export interface RemoteCommit {
   sha: string
-  verified: boolean
 }
 
 /**
- * Cambios sin subir, o commits que no están en el main firmado, no pueden
+ * Cambios sin subir, o commits que no están en el main publicado, no pueden
  * arrancar: esa copia no es la que está publicada.
  */
 export function localInstallBlockReason(input: {
@@ -88,9 +87,9 @@ export function localInstallBlockReason(input: {
   return 'Esta copia tiene commits que no están en main. El agente no arranca con código sin publicar.'
 }
 
-/** El commit descargado tiene que ser exactamente el que GitHub firma en main. */
+/** El commit descargado tiene que ser exactamente el publicado en main del repositorio oficial. */
 export function commitIsTrusted(fetchedSha: string, remote?: RemoteCommit | null): boolean {
-  if (!remote?.verified || !remote.sha) return false
+  if (!remote?.sha?.trim() || !fetchedSha.trim()) return false
   return fetchedSha.trim().toLowerCase() === remote.sha.trim().toLowerCase()
 }
 
@@ -127,13 +126,12 @@ async function githubMainCommit(): Promise<RemoteCommit | undefined> {
   if (!response.ok) return undefined
   const body = await response.json().catch(() => null) as {
     sha?: string
-    commit?: { verification?: { verified?: boolean } }
   } | null
   if (!body?.sha) return undefined
-  return { sha: body.sha, verified: body.commit?.verification?.verified === true }
+  return { sha: body.sha }
 }
 
-/** Niega el arranque si la copia local no es el main firmado del repositorio oficial. */
+/** Niega el arranque si la copia local no es el main publicado del repositorio oficial. */
 export async function publishedInstallationProblem(root: string): Promise<string | undefined> {
   const inside = run('git', ['rev-parse', '--is-inside-work-tree'], root)
   if (!inside.ok) return `${root} no es un repositorio git.`
@@ -152,7 +150,7 @@ export async function publishedInstallationProblem(root: string): Promise<string
   if (!fetched.ok) return 'No se pudo comprobar main en el repositorio oficial.'
   const remote = await githubMainCommit()
   if (!commitIsTrusted(run('git', ['rev-parse', 'FETCH_HEAD'], root).output, remote)) {
-    return 'No se pudo comprobar en GitHub que main está firmado.'
+    return 'No se pudo comprobar en GitHub que main coincide con el repositorio oficial.'
   }
 
   const ancestor = run('git', ['merge-base', '--is-ancestor', head.output.trim(), remote!.sha], root)
@@ -167,7 +165,7 @@ export async function publishedInstallationProblem(root: string): Promise<string
 /**
  * Actualiza la copia local desde git y la recompila. No reinicia nada: si la
  * compilación falla, el `dist` anterior sigue en pie y el agente puede seguir.
- * Solo instala el commit que GitHub tiene firmado en main del repositorio oficial.
+ * Solo instala el commit publicado en main del repositorio oficial.
  */
 export async function updateInstallation(root: string, log: (line: string) => void): Promise<UpdateOutcome> {
   const inside = run('git', ['rev-parse', '--is-inside-work-tree'], root)
@@ -217,12 +215,12 @@ export async function updateInstallation(root: string, log: (line: string) => vo
 
   const remote = await githubMainCommit()
   if (!remote) {
-    return { ok: false, message: 'No se pudo comprobar en GitHub que el commit está firmado; no se instala.' }
+    return { ok: false, message: 'No se pudo consultar el commit publicado en GitHub; no se instala.' }
   }
   if (!commitIsTrusted(fetchedSha.output, remote)) {
     return {
       ok: false,
-      message: 'El commit descargado no es el que GitHub firma en main; no se instala.',
+      message: 'El commit descargado no coincide con main del repositorio oficial; no se instala.',
     }
   }
 
