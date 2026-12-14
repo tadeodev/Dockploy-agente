@@ -53,9 +53,8 @@ Ficheros en `~/.dockploy-agent/` (Windows: `%USERPROFILE%\.dockploy-agent\`): `c
 **No tienes que hacer nada.** Cuando Dockploy empieza a pedir una versión más nueva,
 el agente se descarga el cambio, se recompila y se reinicia solo. Lo verás en `logs`.
 
-Solo instala el commit que GitHub tiene firmado en `main` de
-`tadeodev/Dockploy-agente`. Si el remoto apunta a otro sitio, o el commit no
-está firmado, la actualización se detiene y sigue con la versión que ya corre.
+Instala el commit de `main` de `tadeodev/Dockploy-agente`. Si el remoto apunta
+a otro sitio, la actualización se detiene y sigue con la versión que ya corre.
 Tampoco arranca si esa copia tiene cambios sin subir o commits que no están en `main`.
 `npm ci` no ejecuta scripts de instalación de dependencias.
 

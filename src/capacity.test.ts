@@ -9,7 +9,6 @@ import type { VirtualUserResult } from './loadTestTypes.js'
 import {
   RETRY_AFTER_MS,
   changedFiles,
-  commitIsTrusted,
   isNewerVersion,
   isOfficialRemote,
   localInstallBlockReason,
@@ -109,16 +108,10 @@ test('shouldAttemptUpdate no repite un objetivo que el repositorio aún no publi
   assert.equal(shouldAttemptUpdate('0.6.0', '0.5.0', justTried, 2_000), true)
 })
 
-test('solo el remoto oficial y el commit firmado de main pueden instalarse', () => {
+test('solo el remoto oficial puede instalarse', () => {
   assert.equal(isOfficialRemote('https://github.com/tadeodev/Dockploy-agente.git'), true)
   assert.equal(isOfficialRemote('git@github.com:tadeodev/Dockploy-agente.git'), true)
   assert.equal(isOfficialRemote('https://github.com/otro/Dockploy-agente.git'), false)
-  const sha = '628811c65c73b3f2611d4e5b0144abba005241c9'
-  assert.equal(commitIsTrusted(sha, { sha, verified: true }), true)
-  assert.equal(commitIsTrusted(sha.toUpperCase(), { sha, verified: true }), true)
-  assert.equal(commitIsTrusted(sha, { sha, verified: false }), false)
-  assert.equal(commitIsTrusted('otro', { sha, verified: true }), false)
-  assert.equal(commitIsTrusted(sha, null), false)
 })
 
 test('el agente no arranca con cambios locales ni con commits fuera de main', () => {
